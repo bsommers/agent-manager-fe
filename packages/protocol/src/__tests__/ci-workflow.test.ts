@@ -8,6 +8,25 @@ const text = readFileSync(fileURLToPath(new URL('../../../../.github/workflows/c
 const lines = text.split('\n');
 const indentOf = (l: string): number => l.length - l.trimStart().length;
 
+/** The lines of job `name`: from `  name:` up to the next key at two-space indent. */
+function jobText(name: string): string {
+  const start = lines.indexOf(`  ${name}:`);
+  if (start < 0) return '';
+  let end = start + 1;
+  while (end < lines.length && !(lines[end].trim() !== '' && indentOf(lines[end]) <= 2)) end++;
+  return lines.slice(start, end).join('\n');
+}
+
+/** The text of the step (a `- ` list item) that contains line i. */
+function stepAround(i: number): string {
+  let start = i;
+  while (start > 0 && !/^\s*- /.test(lines[start])) start--;
+  const indent = indentOf(lines[start]);
+  let end = start + 1;
+  while (end < lines.length && (lines[end].trim() === '' || indentOf(lines[end]) > indent)) end++;
+  return lines.slice(start, end).join('\n');
+}
+
 describe('ci.yml policy', () => {
   it('has exactly one permissions block, top-level, granting only contents: read', () => {
     const idx = lines.map((l, i) => (/^\s*permissions\s*:/.test(l) ? i : -1)).filter((i) => i >= 0);
@@ -38,12 +57,33 @@ describe('ci.yml policy', () => {
     }
   });
 
-  it('uses only the two official actions', () => {
-    const names = lines
-      .filter((l) => /^\s*-?\s*uses\s*:/.test(l))
-      .map((l) => /uses:\s*([^@\s]+)@/.exec(l)![1])
-      .sort();
-    expect(names).toEqual(['actions/checkout', 'actions/setup-node']);
+  it('uses only the official actions', () => {
+    const names = [
+      ...new Set(
+        lines.filter((l) => /^\s*-?\s*uses\s*:/.test(l)).map((l) => /uses:\s*([^@\s]+)@/.exec(l)![1])
+      ),
+    ].sort();
+    expect(names).toEqual(['actions/checkout', 'actions/setup-node', 'actions/upload-artifact']);
+  });
+
+  it('uploads artifacts only from steps that run on failure', () => {
+    const uploads = lines.map((l, i) => (/^\s*-?\s*uses\s*:\s*actions\/upload-artifact@/.test(l) ? i : -1)).filter((i) => i >= 0);
+    expect(uploads.length).toBeGreaterThan(0);
+    for (const i of uploads) {
+      const step = stepAround(i);
+      expect(step, lines[i]).toContain('if: failure()');
+    }
+  });
+
+  it('runs the mock e2e in its own e2e job, not in the test job', () => {
+    const test = jobText('test');
+    const e2e = jobText('e2e');
+    expect(test).not.toBe('');
+    expect(e2e).not.toBe('');
+    for (const cmd of ['npm ci', 'npm --prefix server ci', 'npm --prefix qa ci', 'playwright install --with-deps chromium', 'npm run test:e2e']) {
+      expect(e2e, cmd).toContain(cmd);
+    }
+    expect(test).not.toContain('test:e2e');
   });
 
   it('mentions github.base_ref only under an env: block', () => {
