@@ -328,7 +328,10 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
       acceptRejected(ws);
       return;
     }
-    const conn = createConn(ws, world.spec, timeScale, null, (c) => conns.delete(c));
+    // flaky: the drop point is drawn per connection from the world's one PRNG (D-05).
+    const range = world.spec.dropAfterFrames;
+    const dropAfter = range === null ? null : world.drawInt(range[0], range[1]);
+    const conn = createConn(ws, world.spec, timeScale, dropAfter, (c) => conns.delete(c));
     conns.add(conn);
     const forget = () => {
       conn.dispose();
