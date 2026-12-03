@@ -9,9 +9,21 @@ import {
   parseHttpBody,
   parseServerMessage,
 } from '@agent-manager/protocol';
+import { spawn } from 'node:child_process';
+import { createServer as createNetServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import * as path from 'node:path';
 import { startMock } from '../src/mock/server.js';
 import type { MockHandle } from '../src/mock/server.js';
 import { createPrng } from '../src/mock/prng.js';
+import {
+  DEFAULT_MOCK_PORT,
+  FORBIDDEN_PORTS,
+  SCENARIO_NAMES,
+  parseMockOptions,
+  parseScenario,
+} from '../src/mock/options.js';
 
 type Frame = { type: string; [key: string]: any };
 
@@ -499,4 +511,301 @@ describe('mock gateway: HTTP and Origin', () => {
       await c.waitFor((f) => f.type === 'agent:init_list');
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Control endpoint, options, guards and CLI (plan 07-01 task 3)
+// ---------------------------------------------------------------------------
+
+async function control(
+  h: MockHandle,
+  method: 'GET' | 'POST',
+  route: string,
+  init: { body?: string; headers?: Record<string, string> } = {}
+): Promise<{ status: number; body: any }> {
+  const res = await fetch(`${h.url}/__mock${route}`, {
+    method,
+    headers: method === 'POST' ? { 'Content-Type': 'application/json', ...init.headers } : init.headers,
+    body: method === 'POST' ? (init.body ?? '{}') : undefined,
+  });
+  const text = await res.text();
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  return { status: res.status, body };
+}
+
+describe('mock control endpoint', () => {
+  it('GET /__mock/state reports scenario, seed, generation, epoch, connections and counters', async () => {
+    const h = await mock();
+    await ready(h);
+    const r = await control(h, 'GET', '/state');
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({
+      scenario: 'normal',
+      seed: 1,
+      generation: 1,
+      epoch: 'mock-normal-1-1',
+      connections: { total: 1, open: 1 },
+      agents: 0,
+      broadcasts: 0,
+      lastBroadcast: null,
+    });
+  });
+
+  it('POST /__mock/drop closes every socket and keeps the roster', async () => {
+    const h = await mock();
+    const a = await ready(h);
+    const { agent } = await create(a, 'alpha', 'r1');
+    const r = await control(h, 'POST', '/drop');
+    expect(r).toEqual({ status: 200, body: { dropped: 1 } });
+    await a.closed;
+    expect(h.state().connections.open).toBe(0);
+    expect(h.state().agents).toBe(1);
+    const b = await connect(h);
+    const init = await b.waitFor((f) => f.type === 'agent:init_list');
+    expect(init.agents.map((x: { id: string }) => x.id)).toEqual([agent.id]);
+    expect(h.state().connections.total).toBe(2);
+  });
+
+  it('POST /__mock/reset reseeds, empties the roster, resets counters, raises the generation and closes sockets', async () => {
+    const h = await mock();
+    const a = await ready(h);
+    const { agent } = await create(a, 'alpha', 'r1');
+    a.send({ type: 'agent:broadcast', targetAgentIds: [agent.id], data: 'x\r', reqId: 'b1' });
+    await a.barrier();
+    const before = h.state();
+    expect(before.broadcasts).toBe(1);
+    const r = await control(h, 'POST', '/reset', { body: JSON.stringify({ seed: 7 }) });
+    expect(r.status).toBe(200);
+    await a.closed;
+    const s = h.state();
+    expect(s).toMatchObject({
+      scenario: 'normal',
+      seed: 7,
+      generation: 2,
+      agents: 0,
+      broadcasts: 0,
+      lastBroadcast: null,
+      connections: { total: 0, open: 0 },
+    });
+    expect(s.epoch).not.toBe(before.epoch);
+    expect(r.body).toEqual(s);
+  });
+
+  it('reset with an unknown scenario is 400 and changes nothing', async () => {
+    const h = await mock();
+    const a = await ready(h);
+    await create(a, 'alpha', 'r1');
+    const before = h.state();
+    const r = await control(h, 'POST', '/reset', { body: JSON.stringify({ scenario: 'bogus' }) });
+    expect(r.status).toBe(400);
+    expect(parseHttpBody('error', r.body).ok).toBe(true);
+    expect(h.state()).toEqual(before);
+  });
+
+  it('reset with a seed outside 0..4294967295 is 400', async () => {
+    const h = await mock();
+    for (const seed of [-1, 1.5, 4294967296, '3']) {
+      const r = await control(h, 'POST', '/reset', { body: JSON.stringify({ seed }) });
+      expect(r.status).toBe(400);
+    }
+    expect(h.state().generation).toBe(1);
+  });
+
+  it('a POST that is not application/json is 415', async () => {
+    const h = await mock();
+    const r = await control(h, 'POST', '/drop', { headers: { 'Content-Type': 'text/plain' } });
+    expect(r.status).toBe(415);
+    expect(parseHttpBody('error', r.body).ok).toBe(true);
+  });
+
+  it('a foreign Origin is 403 on GET and POST; a loopback Origin is accepted', async () => {
+    const h = await mock();
+    const post = await control(h, 'POST', '/reset', { headers: { Origin: 'http://evil.example' } });
+    expect(post.status).toBe(403);
+    const get = await control(h, 'GET', '/state', { headers: { Origin: 'http://evil.example' } });
+    expect(get.status).toBe(403);
+    expect(h.state().generation).toBe(1);
+    const ok = await control(h, 'GET', '/state', { headers: { Origin: 'http://127.0.0.1:13100' } });
+    expect(ok.status).toBe(200);
+  });
+
+  it('a body over 1 KiB is 413 and malformed JSON is 400', async () => {
+    const h = await mock();
+    const big = await control(h, 'POST', '/reset', { body: JSON.stringify({ pad: 'x'.repeat(2048) }) });
+    expect(big.status).toBe(413);
+    const bad = await control(h, 'POST', '/reset', { body: '{nope' });
+    expect(bad.status).toBe(400);
+    expect(h.state().generation).toBe(1);
+  });
+
+  it('an unknown control path is 404', async () => {
+    const h = await mock();
+    const r = await control(h, 'GET', '/nope');
+    expect(r.status).toBe(404);
+    expect(parseHttpBody('error', r.body).ok).toBe(true);
+  });
+});
+
+describe('mock options', () => {
+  it('defaults to scenario normal, seed 1, port 18190', () => {
+    expect(parseMockOptions([], {})).toEqual({ kind: 'options', scenario: 'normal', seed: 1, port: 18190 });
+    expect(DEFAULT_MOCK_PORT).toBe(18190);
+  });
+
+  it('applies MOCK_SCENARIO, MOCK_SEED and MOCK_PORT when no flag is given', () => {
+    expect(parseMockOptions([], { MOCK_SCENARIO: 'normal', MOCK_SEED: '9', MOCK_PORT: '18200' })).toEqual({
+      kind: 'options',
+      scenario: 'normal',
+      seed: 9,
+      port: 18200,
+    });
+  });
+
+  it('flags override env, in both --x v and --x=v forms', () => {
+    const env = { MOCK_SEED: '9', MOCK_PORT: '18200' };
+    expect(parseMockOptions(['--seed', '4', '--port=18300', '--scenario=normal'], env)).toEqual({
+      kind: 'options',
+      scenario: 'normal',
+      seed: 4,
+      port: 18300,
+    });
+    expect(parseMockOptions(['--seed=5', '--port', '18301'], env)).toMatchObject({ seed: 5, port: 18301 });
+  });
+
+  it('refuses every reserved port by flag and by MOCK_PORT, naming it', () => {
+    expect([...FORBIDDEN_PORTS].sort()).toEqual([3000, 8088, 8089, 13000, 18090].sort());
+    for (const p of FORBIDDEN_PORTS) {
+      expect(() => parseMockOptions(['--port', String(p)], {})).toThrow(new RegExp(`${p}.*reserved`));
+      expect(() => parseMockOptions([], { MOCK_PORT: String(p) })).toThrow(new RegExp(`${p}.*reserved`));
+    }
+  });
+
+  it('refuses ports that are not integers in 1024..65535', () => {
+    for (const p of ['abc', '1023', '65536', '0', '18190.5', '-5', '']) {
+      expect(() => parseMockOptions([`--port=${p}`], {})).toThrow(/port/);
+    }
+  });
+
+  it('refuses seeds that are not integers in 0..4294967295', () => {
+    for (const s of ['x', '-1', '1.5', '4294967296']) {
+      expect(() => parseMockOptions(['--seed', s], {})).toThrow(/seed/);
+    }
+    expect(parseMockOptions(['--seed', '4294967295'], {})).toMatchObject({ seed: 4294967295 });
+    expect(parseMockOptions(['--seed', '0'], {})).toMatchObject({ seed: 0 });
+  });
+
+  it('refuses an unknown scenario, listing the accepted names', () => {
+    expect(() => parseMockOptions(['--scenario', 'chaos'], {})).toThrow(/normal/);
+    expect(() => parseMockOptions([], { MOCK_SCENARIO: 'chaos' })).toThrow(/normal/);
+  });
+
+  it('refuses an unknown flag, a positional argument and a flag without a value', () => {
+    expect(() => parseMockOptions(['--host', '0.0.0.0'], {})).toThrow(/unknown option/);
+    expect(() => parseMockOptions(['extra'], {})).toThrow(/unknown option/);
+    expect(() => parseMockOptions(['--port'], {})).toThrow(/value/);
+  });
+
+  it('--help returns help text instead of options', () => {
+    const r = parseMockOptions(['--help'], {});
+    expect(r.kind).toBe('help');
+    if (r.kind === 'help') expect(r.text).toContain('--scenario');
+  });
+
+  it('parseScenario accepts exactly the listed names', () => {
+    expect(SCENARIO_NAMES).toContain('normal');
+    expect(parseScenario('normal')).toBe('normal');
+    expect(() => parseScenario('bogus')).toThrow(/normal/);
+    expect(() => parseScenario(undefined)).toThrow();
+  });
+});
+
+describe('mock guards', () => {
+  it('startMock refuses a reserved port before binding', async () => {
+    await expect(startMock({ port: 8088 })).rejects.toThrow(/8088.*reserved/);
+  });
+
+  it('binds 127.0.0.1', async () => {
+    const h = await mock();
+    expect(h.url).toBe(`http://127.0.0.1:${h.port}`);
+    expect(h.address).toBe('127.0.0.1');
+  });
+});
+
+const SERVER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TSX = path.join(SERVER_DIR, 'node_modules', '.bin', 'tsx');
+
+/** The environment for a CLI child: the developer's MOCK_* variables never leak in. */
+function childEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith('MOCK_')) delete env[k];
+  return env;
+}
+
+async function freePort(): Promise<number> {
+  const srv = createNetServer();
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function portIsFree(port: number): Promise<boolean> {
+  const srv = createNetServer();
+  return new Promise((resolve) => {
+    srv.once('error', () => resolve(false));
+    srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)));
+  });
+}
+
+describe('mock CLI', () => {
+  it('exits non-zero naming a reserved port and never listens', async () => {
+    const child = spawn(TSX, ['src/mock/index.ts', '--port', '3000'], { cwd: SERVER_DIR, env: childEnv() });
+    let stderr = '';
+    let stdout = '';
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('CLI did not exit'));
+      }, 10_000);
+      child.on('exit', (c) => {
+        clearTimeout(timer);
+        resolve(c);
+      });
+    });
+    expect(code).not.toBe(0);
+    expect(stderr).toMatch(/3000/);
+    expect(stdout).not.toMatch(/mock gateway:/);
+  }, 15_000);
+
+  it('serves health on a free port and exits 0 on SIGTERM, freeing the port', async () => {
+    const port = await freePort();
+    const child = spawn(TSX, ['src/mock/index.ts', '--port', String(port)], { cwd: SERVER_DIR, env: childEnv() });
+    try {
+      let stdout = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      const started = performance.now();
+      while (!stdout.includes('mock gateway:')) {
+        if (performance.now() - started > 10_000) throw new Error('CLI did not start');
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(stdout).toContain(`http://127.0.0.1:${port}`);
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      expect(parseHttpBody('health', await res.json()).ok).toBe(true);
+      const exited = new Promise<number | null>((resolve) => child.on('exit', (c) => resolve(c)));
+      const t0 = performance.now();
+      child.kill('SIGTERM');
+      expect(await exited).toBe(0);
+      expect(performance.now() - t0).toBeLessThan(3000);
+      expect(await portIsFree(port)).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }, 20_000);
 });
