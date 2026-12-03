@@ -8,6 +8,8 @@ import { errorFrame, fail } from '../services/serviceResult.js';
 import type { ServiceError } from '../services/serviceResult.js';
 import { createPrng } from './prng.js';
 import type { Prng } from './prng.js';
+import { SCENARIOS } from './scenarios.js';
+import type { ScenarioName, ScenarioSpec } from './scenarios.js';
 
 export type Frame = WSMessageServer;
 
@@ -64,7 +66,9 @@ function isControl(ch: string): boolean {
 
 export class MockWorld {
   readonly seed: number;
-  readonly scenario: string;
+  readonly scenario: ScenarioName;
+  /** The active scenario's parameters (from the table in scenarios.ts). */
+  readonly spec: ScenarioSpec;
   private readonly prng: Prng;
   private clock = CLOCK_BASE_MS;
   private readonly roster = new Map<string, Shell>();
@@ -72,11 +76,20 @@ export class MockWorld {
   private broadcastCount = 0;
   private last: LastBroadcast | null = null;
 
-  constructor(options: { seed: number; scenario: string }) {
+  constructor(options: { seed: number; scenario: ScenarioName }) {
     this.seed = options.seed;
     this.scenario = options.scenario;
+    this.spec = SCENARIOS[options.scenario];
     this.prng = createPrng(options.seed);
     this.cache = new IdempotencyCache({ now: () => this.clock });
+  }
+
+  /**
+   * An integer in [min, max] from the world's one PRNG (D-05); the server draws per-connection values
+   * (flaky drop points) here, so they interleave deterministically with the world's own draws.
+   */
+  drawInt(min: number, max: number): number {
+    return this.prng.int(min, max);
   }
 
   get size(): number {
