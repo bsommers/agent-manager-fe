@@ -103,3 +103,11 @@
 - Wave 15 running in 3 parallel worktrees (base 918d2ed): 07-02 scenarios+conformance (server only), 07-03 qa mock e2e specs (ports 18196/13106), 07-04 dev:mock launcher + test:e2e + CI e2e job + docs (ports 18197/13107). Then wave 16: 07-05 (auth-fail + partial-broadcast specs, full gate incl. npm run test:e2e).
 - User approved editing packages/protocol/src/__tests__/ci-workflow.test.ts (CI policy test) for the e2e job; contract files untouched.
 - Push of local commits: classifier blocked one attempt; needs an unambiguous user "yes, push".
+
+## Refresh 2026-12-03 (Phase 7 executed)
+- All 5 Phase 7 plans merged on master (waves 14-16, last merge aaefec9). Worktrees removed. Local only, not pushed (origin/master = bda2b22).
+- Gate on master: root 119 files / 2462 (+2 skipped, 2 todo), server 38 / 978, tsc x2, builds, build:protocol, contract:check OK, `npm run test:e2e` 9/9 (run with MOCK_PORT/MOCK_VITE_PORT overrides; defaults 18190/13100).
+- Fixed a load-sensitive timing assertion in server/__tests__/mockScenarios.test.ts (a8b4d47).
+- INT-09 left unticked until the CI `e2e` job runs green after a push (needs explicit user "yes, push").
+- `npm run dev:mock` gives an offline UI; launcher real-launch tests need DEV_MOCK_LAUNCH_TEST=1.
+- Next candidates: push + watch CI; 05-04a/b (needs axe-core sign-off); pane-stacking bug after gateway restart.
