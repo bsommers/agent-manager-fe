@@ -96,3 +96,10 @@
 - New follow-up bug: after gateway restart (1c), rediscovered panes render stacked at the same Grid position (one covers the other's Close button, blank terminal).
 - QA tip: start the QA gateway with TMUX_TMPDIR on /datanapps; otherwise discovery attaches to the user's tmux sessions.
 - Next: Phase 7 full GSD flow. Pushes need a fresh "yes".
+
+## Refresh 2026-12-03 (Phase 7 in progress)
+- Pushed: origin/master = bda2b22. Local ahead: 2118d74 (07-CONTEXT, --auto defaults accepted by user), abef411 (plans 07-01..05, checker PASS; 07-04 slow real-launch test gated by DEV_MOCK_LAUNCH_TEST), 918d2ed (wave 14 merged: 07-01 mock gateway in server/src/mock).
+- Gate after wave 14: root 114 files / 2357 (+2 todo), server 34 / 908, tsc x2, builds, build:protocol, contract:check OK; mock imports no tmux/pty/ssh (grep "tmuxKill" hit is the pre-existing AgentService import, not new).
+- Wave 15 running in 3 parallel worktrees (base 918d2ed): 07-02 scenarios+conformance (server only), 07-03 qa mock e2e specs (ports 18196/13106), 07-04 dev:mock launcher + test:e2e + CI e2e job + docs (ports 18197/13107). Then wave 16: 07-05 (auth-fail + partial-broadcast specs, full gate incl. npm run test:e2e).
+- User approved editing packages/protocol/src/__tests__/ci-workflow.test.ts (CI policy test) for the e2e job; contract files untouched.
+- Push of local commits: classifier blocked one attempt; needs an unambiguous user "yes, push".
