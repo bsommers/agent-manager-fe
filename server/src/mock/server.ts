@@ -1,12 +1,19 @@
-// Offline mock gateway (Phase 7, D-01): a separate Node process that speaks the real wire protocol so
-// the unchanged FE can run through WsAdapter with VITE_BACKEND_URL pointed here. It imports no gateway
-// service (no tmux, node-pty or ssh2) and binds 127.0.0.1 only.
+// Offline mock gateway (Phase 7, D-01): a separate Node process that speaks the real wire protocol of a
+// no-token gateway so the unchanged FE runs through WsAdapter with VITE_BACKEND_URL pointed here. It
+// imports no gateway service (no tmux, node-pty or ssh2), binds 127.0.0.1 only and logs nothing per frame.
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { CONTRACT_VERSION, LIMITS, parseClientMessage } from '../protocol/wsProtocol.js';
-import type { Agent, WSMessageServer } from '../protocol/wsProtocol.js';
+import type { ErrorBody, HealthBody, AgentsBody } from '../protocol/wsProtocol.js';
+import { rejectionFor } from '../gateway/wsFrames.js';
+import { MockWorld } from './state.js';
+import type { Frame, LastBroadcast } from './state.js';
+
+export const MOCK_HOST = '127.0.0.1';
+export const MOCK_SERVER_NAME = 'agent-manager-mock';
+export const MOCK_SERVER_VERSION = '1.0.0';
 
 export interface MockOptions {
   port: number;
@@ -14,13 +21,31 @@ export interface MockOptions {
   seed?: number;
 }
 
+export interface MockState {
+  scenario: string;
+  seed: number;
+  generation: number;
+  epoch: string;
+  connections: { total: number; open: number };
+  agents: number;
+  broadcasts: number;
+  lastBroadcast: LastBroadcast | null;
+}
+
 export interface MockHandle {
   port: number;
   url: string;
+  state(): MockState;
   close(): Promise<void>;
 }
 
-const HOST = '127.0.0.1';
+/** One socket's ordered send path: every frame for this socket goes through send, in call order. */
+interface Conn {
+  ws: WebSocket;
+  send(frame: Frame): void;
+  /** Serializes message handling so replies never overtake earlier ones. */
+  queue: Promise<void>;
+}
 
 /** True for localhost, 127.0.0.0/8 and ::1 (bare or bracketed); anchored, no suffix match. */
 export function isLoopbackName(hostname: string): boolean {
@@ -45,16 +70,51 @@ export function isAllowedOrigin(origin: string | undefined): boolean {
   return isLoopbackName(u.hostname);
 }
 
+function errorBody(code: ErrorBody['error']['code'], message: string): ErrorBody {
+  return { ok: false, error: { code, message, retryable: false } };
+}
+
 export async function startMock(options: MockOptions): Promise<MockHandle> {
-  const epoch = `mock-${options.scenario ?? 'normal'}-${options.seed ?? 1}-1`;
-  const agents = new Map<string, Agent>();
-  const lines = new Map<string, string>();
-  let counter = 0;
+  const scenario = options.scenario ?? 'normal';
+  const seed = options.seed ?? 1;
+  const generation = 1;
+  const epoch = `mock-${scenario}-${seed}-${generation}`;
+  const world = new MockWorld({ seed, scenario });
+  const conns = new Set<Conn>();
+  let total = 0;
+
+  const helloAck = (): Frame => ({
+    type: 'hello_ack',
+    contract: CONTRACT_VERSION,
+    epoch,
+    server: { name: MOCK_SERVER_NAME, version: MOCK_SERVER_VERSION },
+    auth: { required: false },
+    limits: {
+      maxFrameBytes: LIMITS.MAX_FRAME_BYTES,
+      maxInputBytes: LIMITS.MAX_INPUT_BYTES,
+      maxBroadcastTargets: LIMITS.MAX_BROADCAST_TARGETS,
+    },
+    backends: [{ id: 'mock', label: 'Mock', up: true, capabilities: ['terminal', 'broadcast'] }],
+  });
 
   const app = express();
   app.disable('x-powered-by');
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, contract: CONTRACT_VERSION, epoch, backends: [{ id: 'mock', up: true }], agents: agents.size });
+    const body: HealthBody = {
+      ok: true,
+      contract: CONTRACT_VERSION,
+      epoch,
+      backends: [{ id: 'mock', up: true }],
+      agents: world.size,
+    };
+    res.json(body);
+  });
+  app.get('/api/agents', (_req, res) => {
+    const body: AgentsBody = { ok: true, agents: world.agents() };
+    res.json(body);
+  });
+  app.use('/api', (_req, res) => {
+    res.status(404).json(errorBody('NOT_FOUND', 'not found'));
   });
 
   const server = createServer(app);
@@ -65,93 +125,59 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
     verifyClient: (info, cb) => (isAllowedOrigin(info.origin) ? cb(true) : cb(false, 403, 'Origin not allowed')),
   });
 
-  const sendTo = (ws: WebSocket, frame: WSMessageServer) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+  const publish = (frame: Frame) => {
+    for (const c of conns) c.send(frame);
   };
-  const publish = (frame: WSMessageServer) => {
-    for (const c of wss.clients) sendTo(c, frame);
+
+  const handleText = async (conn: Conn, text: string): Promise<void> => {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const parsed = parseClientMessage(raw);
+    if (!parsed.ok) {
+      const rejection = rejectionFor(raw, parsed);
+      if (rejection) conn.send(rejection);
+      return;
+    }
+    const msg = parsed.msg;
+    if (msg.type === 'hello') {
+      conn.send(helloAck());
+      return;
+    }
+    if (msg.type === 'ping') {
+      if (Number.isFinite(msg.t)) conn.send({ type: 'pong', t: msg.t });
+      return;
+    }
+    const effects = await world.handle(msg);
+    for (const f of effects.reply) conn.send(f);
+    for (const f of effects.publish) publish(f);
   };
-  const prompt = (a: Agent) => `${a.name}@mock-0000$ `;
 
   wss.on('connection', (ws) => {
-    sendTo(ws, { type: 'agent:init_list', agents: [...agents.values()] });
+    total += 1;
+    const conn: Conn = {
+      ws,
+      send: (frame) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+      },
+      queue: Promise.resolve(),
+    };
+    conns.add(conn);
+    ws.on('close', () => conns.delete(conn));
+    ws.on('error', () => conns.delete(conn));
+    conn.send({ type: 'agent:init_list', agents: world.agents() });
     ws.on('message', (data) => {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      const r = parseClientMessage(raw);
-      if (!r.ok) return;
-      const msg = r.msg;
-      switch (msg.type) {
-        case 'hello':
-          sendTo(ws, {
-            type: 'hello_ack',
-            contract: CONTRACT_VERSION,
-            epoch,
-            server: { name: 'agent-manager-mock', version: '1.0.0' },
-            auth: { required: false },
-            limits: {
-              maxFrameBytes: LIMITS.MAX_FRAME_BYTES,
-              maxInputBytes: LIMITS.MAX_INPUT_BYTES,
-              maxBroadcastTargets: LIMITS.MAX_BROADCAST_TARGETS,
-            },
-            backends: [{ id: 'mock', label: 'Mock', up: true, capabilities: ['terminal', 'broadcast'] }],
-          });
-          return;
-        case 'ping':
-          if (Number.isFinite(msg.t)) sendTo(ws, { type: 'pong', t: msg.t });
-          return;
-        case 'agent:create': {
-          counter += 1;
-          const agent: Agent = {
-            id: `m-${String(counter).padStart(8, '0')}`,
-            name: msg.name,
-            mode: msg.mode,
-            targetHost: msg.targetHost,
-            status: 'running',
-            unreadOutput: false,
-            layout: { isFloating: false },
-            createdAt: 0,
-            lastActivity: 0,
-          };
-          agents.set(agent.id, agent);
-          lines.set(agent.id, '');
-          if (msg.reqId) sendTo(ws, { type: 'agent:ack', reqId: msg.reqId, op: 'create', ok: true, agent });
-          publish({ type: 'agent:added', agent });
-          sendTo(ws, { type: 'agent:output', agentId: agent.id, data: `mock agent ${agent.name}\r\n${prompt(agent)}` });
-          return;
-        }
-        case 'agent:input': {
-          const agent = agents.get(msg.agentId);
-          if (!agent) return;
-          let out = '';
-          let line = lines.get(agent.id) ?? '';
-          for (const ch of msg.data) {
-            if (ch === '\r') {
-              const m = /^echo (.*)$/.exec(line.trim());
-              out += `\r\n${m ? m[1] : line.trim()}\r\n${prompt(agent)}`;
-              line = '';
-            } else if (ch >= ' ') {
-              out += ch;
-              line += ch;
-            }
-          }
-          lines.set(agent.id, line);
-          if (out) publish({ type: 'agent:output', agentId: agent.id, data: out });
-          return;
-        }
-        default:
-          return;
-      }
+      const text = data.toString();
+      conn.queue = conn.queue.then(() => handleText(conn, text)).catch(() => undefined);
     });
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(options.port, HOST, () => {
+    server.listen(options.port, MOCK_HOST, () => {
       server.removeListener('error', reject);
       resolve();
     });
@@ -160,12 +186,24 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
 
   return {
     port,
-    url: `http://${HOST}:${port}`,
+    url: `http://${MOCK_HOST}:${port}`,
+    state: () => ({
+      scenario,
+      seed,
+      generation,
+      epoch,
+      connections: { total, open: conns.size },
+      agents: world.size,
+      broadcasts: world.broadcasts,
+      lastBroadcast: world.lastBroadcast,
+    }),
     close: () =>
       new Promise<void>((resolve) => {
-        for (const c of wss.clients) c.terminate();
+        for (const c of conns) c.ws.terminate();
+        conns.clear();
         wss.close();
         server.close(() => resolve());
+        server.closeAllConnections();
       }),
   };
 }
