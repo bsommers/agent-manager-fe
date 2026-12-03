@@ -89,3 +89,10 @@
 - Pushed: 54 commits, origin/master = local master = 1187345 (before this checkpoint commit). Push done via `GH_TOKEN=$(gh auth token --user bsommers) git push origin master`.
 - Tree clean otherwise, no worktrees/jobs/ports.
 - Next (user plan): plan 05-04 (gsd-planner, sonnet) -> Phase 1 close (01-EVIDENCE.md) -> Phase 7 full GSD flow. Pushes need a fresh "yes".
+
+## Refresh 2026-12-03
+- 63d78cd: plans 05-04a (wave 5, themes/tokens/terminal, Task 1 = axe-core human checkpoint) + 05-04b (wave 6, reduced motion, axe audit, docs, gate); both passed plan-checker. Not executed.
+- Phase 1 closed: section 5 manual QA PASS live (18 steps, own stack 18090/13000, isolated TMUX_TMPDIR so tmux discovery cannot attach to user sessions like bilterm). Evidence in 01-EVIDENCE.md.
+- New follow-up bug: after gateway restart (1c), rediscovered panes render stacked at the same Grid position (one covers the other's Close button, blank terminal).
+- QA tip: start the QA gateway with TMUX_TMPDIR on /datanapps; otherwise discovery attaches to the user's tmux sessions.
+- Next: Phase 7 full GSD flow. Pushes need a fresh "yes".

@@ -15,7 +15,7 @@ Frontend, backend, test-suite enhancement, codebase improvements, and fan-out/se
 3. Manual QA per `docs/qa-test-plan.md` for broadcast, search, toasts
 
 Plans: 1 plan (executed; phase stays open for the human QA checkpoint only)
-- [ ] 01-01-PLAN.md - Record baseline evidence, reconcile docs with shipped code, run manual QA checkpoint (wave 1). Executed and merged 2026-11-07: VER-01 PASS, docs reconciled (DOC-01); criterion 3 (manual QA per `docs/qa-test-plan.md` section 5) is PENDING-HUMAN and must be recorded in `01-EVIDENCE.md` to close the phase.
+- [x] 01-01-PLAN.md - Record baseline evidence, reconcile docs with shipped code, run manual QA checkpoint (wave 1). Executed and merged 2026-11-07: VER-01 PASS, docs reconciled (DOC-01); criterion 3 manual QA (section 5) PASS live 2026-12-03, recorded in `01-EVIDENCE.md`. Phase 1 complete.
 
 ---
 
@@ -42,7 +42,7 @@ Phase numbers continue after v1.1 (no restart). Source milestone mapping: M-INT-
 
 | Wave | Plans | Status |
 |------|-------|--------|
-| 1 | 01-01, 02-01, 03-01, 04-01 | Complete. 01-01 manual QA pending-human. |
+| 1 | 01-01, 02-01, 03-01, 04-01 | Complete. 01-01 manual QA passed 2026-12-03. |
 | 2 | 02-02, 03-02, 05-01 | Planned. 05-01 touches only modals, so it needs none of the files 03-02 (Header, App) and 02-0x (package.json) own. |
 | 3 | 02-03, 05-02, 05-03 (planned); 10-01, 10-02 (merged) | 02-03 needs 02-02 (same package files) and owns `packages/protocol/**`. 10-01 and 10-02 are the Phase 10 roster slice pulled forward on 2026-11-07 and are merged, so 05-03 plans against the current `AgentPane.tsx`. 05-02 owns Header.tsx, App.tsx, Toolbar.tsx, TerminalView.tsx, the shared UI store, `src/keyboard/**` and the keyboard docs; 05-03 owns FloatingPane.tsx, AgentPane.tsx, AgentControls.tsx and `paneKeyboard.ts`. The three plans are disjoint (checked with `node .planning/tools/check-wave-collisions.mjs --pending`) and fill the configured `max_concurrent_agents` of three. 05-02 documents the pane keys 05-03 implements (10 px, 50 px with Shift); the two must agree at merge. |
 | 4 | 02-04 (planned); 09.1-01, 09.1-02, 09.1-03 (planned); Phase 6 plans (to plan; needs 02-03 merged) | 02-04 owns package.json, CI and the surface snapshot; Phase 6 owns `server/src` dispatch and FE lifecycle, so they are disjoint. The 09.1 plans have disjoint file ownership; merge 09.1-03 before 02-04 (see Phase 9.1). Phase 6 starts with the agent service-layer plan, which needs no catalog; its destructive-policy plan needs Phase 2.1 and so lands after wave 5. |

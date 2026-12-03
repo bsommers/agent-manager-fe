@@ -14,7 +14,7 @@ ID scheme: `INT-nn` = M-INT-n, `UX-nn` = M-UI-n (the UI plan's `UI-nn` collides 
 
 ## v1.1 (active)
 - [x] VER-01: Full suite (`npm test`, `tsc`, server tests) verified green for fan-out/search work (evidence in `.planning/phases/01-*/01-EVIDENCE.md`; re-verified green at master 3beb488)
-- [x] DOC-01: Reconcile docs/plans checkboxes and docs with shipped code (done in 01-01; the phase's manual QA checkpoint is still PENDING-HUMAN and keeps Phase 1 open)
+- [x] DOC-01: Reconcile docs/plans checkboxes and docs with shipped code (done in 01-01; manual QA passed 2026-12-03, Phase 1 closed)
 
 ## v2.0 Live-Connected Command Center (planned)
 

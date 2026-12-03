@@ -3,7 +3,7 @@ gsd_state_version: "1.0"
 milestone: v1.1
 milestone_name: Fan-out Close-out (active)
 current_phase_name: "wave 3: 02-03, 05-02, 05-03, plus pulled-forward Phase 10 slice 10-01/10-02"
-status: Wave 2 merged and green. Phase 3 (transport + connection UI) is complete pending manual QA. Phase 1 stays open for the human QA checkpoint only.
+status: Wave 2 merged and green. Phase 3 (transport + connection UI) is complete pending manual QA. Phase 1 complete (manual QA passed 2026-12-03).
 stopped_at: Phase 8 complete (live browser QA passed 2026-11-17; INT-02 ticked)
 last_updated: "2026-11-12T04:00:09.423Z"
 last_activity: 2026-11-08
@@ -21,15 +21,15 @@ progress:
 ## Current Position
 
 Milestone: v1.1 Fan-out Close-out (active, open only for a human QA checkpoint); v2.0 Live-Connected Command Center and v2.1 Multi-Backend and Fleet defined in ROADMAP.md
-Phase: waves 1-3 merged (wave 3: 02-03, 05-02, 05-03, plus pulled-forward Phase 10 slice 10-01/10-02); wave 4 9.1 bug fixes merged; 02-04 merged (contract snapshot includes agent:kill killSession/confirm; contract:update was a no-op); Phase 2.1 wave 5 (02.1-01 JSON Schema, 02.1-02 operations catalog) merged; 02.1-03 (wave 6) merged, Phase 2.1 complete; Phase 6 plans 06-01..06-07 all merged (waves 7-10), live QA of W8+W9 passed; next: plan 05-04, Phase 1 close, Phase 8, Phase 7
-Status: Wave 2 merged and green. Phase 3 (transport + connection UI) is complete pending manual QA. Phase 1 stays open for the human QA checkpoint only.
+Phase: waves 1-3 merged (wave 3: 02-03, 05-02, 05-03, plus pulled-forward Phase 10 slice 10-01/10-02); wave 4 9.1 bug fixes merged; 02-04 merged (contract snapshot includes agent:kill killSession/confirm; contract:update was a no-op); Phase 2.1 wave 5 (02.1-01 JSON Schema, 02.1-02 operations catalog) merged; 02.1-03 (wave 6) merged, Phase 2.1 complete; Phase 6 plans 06-01..06-07 all merged (waves 7-10), live QA of W8+W9 passed; 05-04 planned as 05-04a/b; Phase 1 closed; next: Phase 7
+Status: Wave 2 merged and green. Phase 3 (transport + connection UI) is complete pending manual QA. Phase 1 complete (manual QA passed 2026-12-03).
 Last activity: 2026-11-08 - Phase 2.1 complete (02.1-03 merged); gate passed (root 77 files / 1324 tests, server 13 / 208, tsc, builds, contract:check). INT-12 done. Flaky: server hardening liveness test under load
 
 ## Wave 1 results (merged, green)
 
 | Plan | Result | Summary |
 |------|--------|---------|
-| 01-01 | Partial: VER-01 PASS, DOC-01 docs reconciled; manual tmux/browser QA PENDING-HUMAN | `.planning/phases/01-*/01-01-SUMMARY.md`, `01-EVIDENCE.md` |
+| 01-01 | Complete: VER-01 PASS, DOC-01 reconciled, manual QA (section 5) PASS 2026-12-03 | `.planning/phases/01-*/01-01-SUMMARY.md`, `01-EVIDENCE.md` |
 | 02-01 | Complete: `packages/protocol` (`@agent-manager/protocol`) with hand-written table-driven validators for the 8 existing messages; FE (alias) and server (`file:` link to built dist) consume it | `02-01-SUMMARY.md` |
 | 03-01 | Complete: Transport (500 ms x2 / 15 s full-jitter reconnect, 15 s ping / 10 s timeout heartbeat, 4401 auth_failed), WsAdapter, MockAdapter (explicit Demo mode), `connectionStore`, truthful `agentSocket` shim | `03-01-SUMMARY.md` |
 | 04-01 | Complete: loopback-only bind (non-loopback HOST refused), Origin allowlist (403), 1 MiB frame cap (1009), app `pong`, hostile-frame guard, liveness reaping, `server/README.md` | `04-01-SUMMARY.md` |
@@ -109,7 +109,7 @@ Merge gate after each wave (run from the repo root after `npm ci` in the root an
 
 ## Open items for a human
 
-1. Run the manual QA in `docs/qa-test-plan.md` section 5 (live tmux + browser) and record the per-step result in `.planning/phases/01-*/01-EVIDENCE.md`; this closes Phase 1.
+1. DONE 2026-12-03: Phase 1 manual QA passed (01-EVIDENCE.md). Follow-up: panes stacked in Grid view after gateway-restart rediscovery (see 01-EVIDENCE.md notes).
 2. When creating worktrees for wave 2, base them on current master: wave-1 executors started from the pre-planning commit 95521d0 and had to fast-forward before they could read their plans.
 
 ## Open questions (from the backend plan, to resolve in Phases 24-26)
