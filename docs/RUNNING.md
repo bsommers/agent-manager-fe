@@ -74,6 +74,47 @@ npm run start:frontend
 
 ---
 
+### Method C: Offline mock gateway (`npm run dev:mock`)
+
+For UI work without SSH, tmux or a real gateway. `npm run dev:mock` starts the offline mock gateway (a separate
+Node process in `server/src/mock/` that speaks the real wire protocol) and then a vite dev server with
+`VITE_BACKEND_URL` pointed at it. The frontend runs unchanged; this is not the in-browser demo mode
+(`VITE_DEMO_MODE`), which still exists and is not affected.
+
+```bash
+npm run dev:mock                                    # scenario normal, seed 1
+npm run dev:mock -- --scenario flaky --seed 7       # pick a scenario and a seed
+npm run dev:mock -- --help
+```
+
+Scenarios (the timing and size parameters live in
+[`server/src/mock/scenarios.ts`](../server/src/mock/scenarios.ts)):
+
+| Scenario | What it does |
+| -------- | ------------ |
+| `normal` | Well-behaved gateway: creates, echoes typed commands, broadcasts. |
+| `flaky` | Drops the socket at seeded points, so the UI reconnects and replays. |
+| `auth-fail` | Requires a token, rejects the hello with `auth_failed` and closes with 4401. |
+| `slow` | Delays acks and output. |
+| `large-output` | Bursts output near the protocol limits in `packages/protocol/src/limits.ts`. |
+| `partial-broadcast-failure` | Some targets of a broadcast return an error ack. |
+
+All randomness comes from one seeded generator, so the same scenario and seed replay the same session (ids, output,
+drop and failure points).
+
+- UI: `http://127.0.0.1:13100`; mock: `http://127.0.0.1:18190` (`ws://127.0.0.1:18190/ws`). Both bind 127.0.0.1 only.
+- Override the ports with `MOCK_PORT` and `MOCK_VITE_PORT`, e.g.
+  `MOCK_PORT=18195 MOCK_VITE_PORT=13105 npm run dev:mock`. The two must differ.
+- Ports 8088, 8089, 3000, 18090 and 13000 (the regular stack) are refused, and so is a port that is already in use;
+  nothing is started in either case.
+- Only `--scenario`, `--seed` and `--help` are accepted (the ports come from the env variables).
+- Ctrl-C (or SIGTERM) stops both the mock and vite; if either one exits, the other is stopped too. The launcher
+  (`scripts/dev-mock.mjs`) uses no tmux, writes no PID files and signals only the two process groups it started.
+- The mock's control endpoint (`/__mock/state`, `/__mock/reset`, `/__mock/drop`) is described in
+  [server/README.md](../server/README.md#offline-mock-gateway).
+
+---
+
 ## 4. Environment Variables Configuration
 
 Both backend and frontend can be customized via environment variables:
@@ -234,6 +275,25 @@ cd server && npm test
 # Test frontend & backend TypeScript compilation
 npm run build && cd server && npm run build
 ```
+
+### End-to-end tests (`npm run test:e2e`)
+```bash
+TMPDIR=/path/on/disk npm run test:e2e     # same as: npm --prefix qa run test:mock
+```
+
+This runs the Playwright mock suite (`qa/e2e/mock/*.e2e.ts`, config `qa/playwright.mock.config.ts`). The config
+starts the offline mock gateway and a vite dev server itself and stops them afterwards, so nothing else needs to be
+running. It does not touch the live stack and is separate from the live QA driver (`cd qa && npx playwright test`).
+
+- Ports 18190 and 13100 must be free (the config refuses to reuse a running server); `MOCK_PORT` and
+  `MOCK_VITE_PORT` override them, with the same reserved-port refusal as `dev:mock`.
+- Locally the installed Google Chrome is used (`channel: 'chrome'`). In CI (`CI` set) the bundled Playwright
+  chromium is used, installed with `npx playwright install --with-deps chromium`.
+- Reports go to `qa/playwright-report/mock` (`npx playwright show-report playwright-report/mock` from `qa/`) and
+  traces and screenshots of failures to `qa/test-results/mock`.
+- If `/tmp` is a RAM-backed tmpfs, point `TMPDIR` at a disk-backed directory.
+- CI runs the same command in its own `e2e` job and uploads the report as the `playwright-report-mock` artifact when
+  the job fails.
 
 ---
 

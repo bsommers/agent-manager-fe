@@ -11,6 +11,8 @@
     "test": "vitest run",
     "contract:check": "vite-node packages/protocol/scripts/contract-check.ts",
     "contract:update": "vitest run packages/protocol/src/__tests__/surface.test.ts -u",
+    "dev:mock": "node scripts/dev-mock.mjs",
+    "test:e2e": "npm --prefix qa run test:mock",
     "start:backend": "./scripts/start-backend.sh",
     "start:frontend": "./scripts/start-frontend.sh",
     "start:all": "./scripts/start-all.sh"

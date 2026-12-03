@@ -177,3 +177,61 @@ above: with `AGENT_MANAGER_TOKEN` set every route except the minimal health need
 
 The authoritative wire contract is in
 [docs/superpowers/specs/2026-11-07-fe-be-contract.md](../docs/superpowers/specs/2026-11-07-fe-be-contract.md).
+
+## Offline mock gateway
+
+`src/mock/` is a stand-in gateway for UI development and the mock e2e. It speaks the real wire protocol (`/ws`,
+`/api/health`, `/api/agents`) from a seeded, in-memory world; there is no tmux, SSH or shell behind it. The frontend
+connects to it unchanged. The root `npm run dev:mock` starts it together with vite (see
+[docs/RUNNING.md](../docs/RUNNING.md), Method C).
+
+```bash
+npm run mock                                       # normal, seed 1, port 18190 (premock builds the protocol)
+npm run mock -- --scenario flaky --seed 7 --port 18195
+npm run mock -- --help
+```
+
+Flags win over the env variables `MOCK_SCENARIO` (default `normal`), `MOCK_SEED` (integer 0..4294967295, default 1)
+and `MOCK_PORT` (default 18190). Bad options exit 2; SIGINT or SIGTERM closes the server and exits 0.
+
+Scenarios (parameters in [`src/mock/scenarios.ts`](src/mock/scenarios.ts)):
+
+- `normal` - well-behaved gateway: create, echo typed commands, broadcast.
+- `flaky` - drops the socket at seeded points, so the frontend reconnects and replays.
+- `auth-fail` - requires a token, rejects the hello with `auth_failed` and closes with 4401.
+- `slow` - delays acks and output.
+- `large-output` - bursts output near the protocol limits.
+- `partial-broadcast-failure` - some targets of a broadcast return an error ack.
+
+All randomness comes from one seeded generator per world and all timestamps from a virtual clock, so the same scenario
+and seed give the same frames.
+
+Control endpoint (mock only, used by the e2e specs):
+
+| Route | Result |
+| ----- | ------ |
+| `GET /__mock/state` | `{ scenario, seed, generation, epoch, connections: { total, open }, agents, broadcasts, lastBroadcast }` |
+| `POST /__mock/reset` with `{ "scenario"?: string, "seed"?: number }` | Replaces the world (roster, generator, reqId cache) and returns the new state |
+| `POST /__mock/drop` | Closes every open WebSocket; returns `{ "dropped": n }` |
+
+```bash
+curl -s http://127.0.0.1:18190/__mock/state
+curl -s -X POST -H 'Content-Type: application/json' -d '{"scenario":"slow","seed":3}' http://127.0.0.1:18190/__mock/reset
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:18190/__mock/drop
+```
+
+Guards, in order: an `Origin` that is not a loopback `http(s)` origin is `403` (no `Origin`, as from curl, passes);
+a `POST` that is not `application/json` is `415`; bodies over 1 KiB are `413`; malformed JSON or an invalid
+scenario or seed is `400`; any other path is `404`. Errors use the `ErrorBody` envelope with fixed messages.
+
+Guarantees:
+
+- Binds `127.0.0.1` only. The WebSocket upgrade accepts only loopback origins.
+- Imports no terminal, SSH or process code (no `node-pty`, `ssh2`, tmux or `child_process`); it reuses only the
+  gateway's pure frame, idempotency and error modules.
+- Ports 8088, 8089, 3000, 18090 and 13000 (the regular stack) are refused before anything binds.
+- No PID files and no child processes.
+
+Tests: `__tests__/mockServer.test.ts` drives the mock over a real WebSocket client (protocol conformance, idempotency,
+control routes, options); the scenario conformance and same-seed determinism suites sit next to it as
+`__tests__/mock*.test.ts`.
