@@ -8,21 +8,28 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { CONTRACT_VERSION, LIMITS, parseClientMessage } from '../protocol/wsProtocol.js';
 import type { ErrorBody, HealthBody, AgentsBody } from '../protocol/wsProtocol.js';
 import { rejectionFor } from '../gateway/wsFrames.js';
+import { createControlRouter, isAllowedOrigin } from './control.js';
+import type { ResetRequest } from './control.js';
+import { DEFAULT_MOCK_SEED, assertPortAllowed, isValidSeed, parseScenario } from './options.js';
+import type { ScenarioName } from './options.js';
 import { MockWorld } from './state.js';
 import type { Frame, LastBroadcast } from './state.js';
+
+export { isAllowedOrigin, isLoopbackName } from './control.js';
 
 export const MOCK_HOST = '127.0.0.1';
 export const MOCK_SERVER_NAME = 'agent-manager-mock';
 export const MOCK_SERVER_VERSION = '1.0.0';
 
 export interface MockOptions {
+  /** 0 picks a free port (tests); a reserved port is refused before anything is created. */
   port: number;
   scenario?: string;
   seed?: number;
 }
 
 export interface MockState {
-  scenario: string;
+  scenario: ScenarioName;
   seed: number;
   generation: number;
   epoch: string;
@@ -34,8 +41,14 @@ export interface MockState {
 
 export interface MockHandle {
   port: number;
+  /** The bound address; always 127.0.0.1. */
+  address: string;
   url: string;
   state(): MockState;
+  /** Reseeds the world (empty roster), raises the generation, resets the counters and closes every socket. */
+  reset(request?: ResetRequest): MockState;
+  /** Closes every open socket and keeps the roster; returns how many were closed. */
+  drop(): number;
   close(): Promise<void>;
 }
 
@@ -47,39 +60,24 @@ interface Conn {
   queue: Promise<void>;
 }
 
-/** True for localhost, 127.0.0.0/8 and ::1 (bare or bracketed); anchored, no suffix match. */
-export function isLoopbackName(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === 'localhost' || h === '::1' || h === '[::1]') return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!m) return false;
-  const octets = m.slice(1).map(Number);
-  return octets[0] === 127 && octets.every((o) => o >= 0 && o <= 255);
-}
-
-/** A missing Origin (non-browser tool) or an http(s) Origin on a loopback host. */
-export function isAllowedOrigin(origin: string | undefined): boolean {
-  if (origin === undefined || origin === '') return true;
-  let u: URL;
-  try {
-    u = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  return isLoopbackName(u.hostname);
-}
-
 function errorBody(code: ErrorBody['error']['code'], message: string): ErrorBody {
   return { ok: false, error: { code, message, retryable: false } };
 }
 
+function epochOf(scenario: string, seed: number, generation: number): string {
+  return `mock-${scenario}-${seed}-${generation}`;
+}
+
 export async function startMock(options: MockOptions): Promise<MockHandle> {
-  const scenario = options.scenario ?? 'normal';
-  const seed = options.seed ?? 1;
-  const generation = 1;
-  const epoch = `mock-${scenario}-${seed}-${generation}`;
-  const world = new MockWorld({ seed, scenario });
+  // Defense in depth: options.ts refuses these too, but no caller may bind the user's stack.
+  assertPortAllowed(options.port);
+  let scenario: ScenarioName = parseScenario(options.scenario ?? 'normal');
+  const initialSeed = options.seed ?? DEFAULT_MOCK_SEED;
+  if (!isValidSeed(initialSeed)) throw new Error('seed must be an integer in 0..4294967295');
+  let seed = initialSeed;
+  let generation = 1;
+  let epoch = epochOf(scenario, seed, generation);
+  let world = new MockWorld({ seed, scenario });
   const conns = new Set<Conn>();
   let total = 0;
 
@@ -96,6 +94,38 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
     },
     backends: [{ id: 'mock', label: 'Mock', up: true, capabilities: ['terminal', 'broadcast'] }],
   });
+
+  const state = (): MockState => ({
+    scenario,
+    seed,
+    generation,
+    epoch,
+    connections: { total, open: conns.size },
+    agents: world.size,
+    broadcasts: world.broadcasts,
+    lastBroadcast: world.lastBroadcast,
+  });
+
+  const dropAll = (): number => {
+    const n = conns.size;
+    for (const c of conns) c.ws.terminate();
+    conns.clear();
+    return n;
+  };
+
+  const reset = (request: ResetRequest = {}): MockState => {
+    const nextScenario = request.scenario === undefined ? scenario : parseScenario(request.scenario);
+    const nextSeed = request.seed === undefined ? seed : request.seed;
+    if (!isValidSeed(nextSeed)) throw new Error('seed must be an integer in 0..4294967295');
+    dropAll();
+    scenario = nextScenario;
+    seed = nextSeed;
+    generation += 1;
+    epoch = epochOf(scenario, seed, generation);
+    world = new MockWorld({ seed, scenario });
+    total = 0;
+    return state();
+  };
 
   const app = express();
   app.disable('x-powered-by');
@@ -116,6 +146,7 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
   app.use('/api', (_req, res) => {
     res.status(404).json(errorBody('NOT_FOUND', 'not found'));
   });
+  app.use('/__mock', createControlRouter({ state, reset, drop: dropAll }));
 
   const server = createServer(app);
   const wss = new WebSocketServer({
@@ -130,6 +161,8 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
   };
 
   const handleText = async (conn: Conn, text: string): Promise<void> => {
+    // A socket closed by drop or reset no longer acts on the world.
+    if (!conns.has(conn)) return;
     let raw: unknown;
     try {
       raw = JSON.parse(text);
@@ -182,25 +215,18 @@ export async function startMock(options: MockOptions): Promise<MockHandle> {
       resolve();
     });
   });
-  const port = (server.address() as AddressInfo).port;
+  const bound = server.address() as AddressInfo;
 
   return {
-    port,
-    url: `http://${MOCK_HOST}:${port}`,
-    state: () => ({
-      scenario,
-      seed,
-      generation,
-      epoch,
-      connections: { total, open: conns.size },
-      agents: world.size,
-      broadcasts: world.broadcasts,
-      lastBroadcast: world.lastBroadcast,
-    }),
+    port: bound.port,
+    address: bound.address,
+    url: `http://${MOCK_HOST}:${bound.port}`,
+    state,
+    reset,
+    drop: dropAll,
     close: () =>
       new Promise<void>((resolve) => {
-        for (const c of conns) c.ws.terminate();
-        conns.clear();
+        dropAll();
         wss.close();
         server.close(() => resolve());
         server.closeAllConnections();
