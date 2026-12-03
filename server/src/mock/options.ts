@@ -1,13 +1,14 @@
 // Mock CLI options (D-04, D-08). Pure: the caller passes argv and env, so nothing here reads the
 // process, and a developer's exported variables never reach the tests.
+import { SCENARIO_NAMES } from './scenarios.js';
+import type { ScenarioName } from './scenarios.js';
 
 export const DEFAULT_MOCK_PORT = 18190;
 export const DEFAULT_MOCK_SEED = 1;
 /** The user's running stack; the mock never binds, probes or stops these. */
 export const FORBIDDEN_PORTS: readonly number[] = Object.freeze([8088, 8089, 3000, 18090, 13000]);
-/** The single list of accepted scenario names (07-02 widens it). */
-export const SCENARIO_NAMES = Object.freeze(['normal'] as const);
-export type ScenarioName = (typeof SCENARIO_NAMES)[number];
+export { SCENARIO_NAMES } from './scenarios.js';
+export type { ScenarioName } from './scenarios.js';
 export const MAX_SEED = 4294967295;
 
 export type MockCliResult =

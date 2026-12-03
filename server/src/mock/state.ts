@@ -8,6 +8,8 @@ import { errorFrame, fail } from '../services/serviceResult.js';
 import type { ServiceError } from '../services/serviceResult.js';
 import { createPrng } from './prng.js';
 import type { Prng } from './prng.js';
+import { INJECTED_FAILURE_MESSAGE, SCENARIOS } from './scenarios.js';
+import type { LargeOutputSpec, ScenarioName, ScenarioSpec } from './scenarios.js';
 
 export type Frame = WSMessageServer;
 
@@ -33,6 +35,14 @@ export const CLOCK_STEP_MS = 1000;
 /** The longest line the echo shell buffers; extra characters are dropped. */
 export const MAX_LINE_CHARS = 4096;
 const RESPONSE_PREVIEW_CHARS = 80;
+/** large-output: printable ASCII that JSON never escapes (no quote, no backslash), so 1 char = 1 byte. */
+const BURST_ALPHABET = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCharCode(0x20 + i)).filter(
+  (ch) => ch !== '"' && ch !== '\\'
+);
+const BURST_CHUNK_CHARS = 64;
+const BURST_LINE_CHARS = 76;
+/** CR LF serializes to four JSON bytes. */
+const CRLF_JSON_BYTES = 4;
 
 const RESPONSE_WORDS = [
   'ok',
@@ -64,7 +74,9 @@ function isControl(ch: string): boolean {
 
 export class MockWorld {
   readonly seed: number;
-  readonly scenario: string;
+  readonly scenario: ScenarioName;
+  /** The active scenario's parameters (from the table in scenarios.ts). */
+  readonly spec: ScenarioSpec;
   private readonly prng: Prng;
   private clock = CLOCK_BASE_MS;
   private readonly roster = new Map<string, Shell>();
@@ -72,11 +84,20 @@ export class MockWorld {
   private broadcastCount = 0;
   private last: LastBroadcast | null = null;
 
-  constructor(options: { seed: number; scenario: string }) {
+  constructor(options: { seed: number; scenario: ScenarioName }) {
     this.seed = options.seed;
     this.scenario = options.scenario;
+    this.spec = SCENARIOS[options.scenario];
     this.prng = createPrng(options.seed);
     this.cache = new IdempotencyCache({ now: () => this.clock });
+  }
+
+  /**
+   * An integer in [min, max] from the world's one PRNG (D-05); the server draws per-connection values
+   * (flaky drop points) here, so they interleave deterministically with the world's own draws.
+   */
+  drawInt(min: number, max: number): number {
+    return this.prng.int(min, max);
   }
 
   get size(): number {
@@ -159,7 +180,14 @@ export class MockWorld {
     const shell: Shell = { agent, line: '', promptHex: this.prng.hex(4) };
     this.roster.set(id, shell);
     publish.push({ type: 'agent:added', agent: { ...agent } });
-    publish.push({ type: 'agent:output', agentId: id, data: `[mock] session started\r\n${this.prompt(shell)}` });
+    if (this.spec.largeOutput) {
+      // large-output: the burst goes between the banner and the prompt, so the terminal ends on a prompt.
+      publish.push({ type: 'agent:output', agentId: id, data: '[mock] session started\r\n' });
+      this.burst(id, this.spec.largeOutput, publish);
+      publish.push({ type: 'agent:output', agentId: id, data: this.prompt(shell) });
+    } else {
+      publish.push({ type: 'agent:output', agentId: id, data: `[mock] session started\r\n${this.prompt(shell)}` });
+    }
     return { ok: true, ack: { op: 'create', agent: { ...agent } } };
   }
 
@@ -190,11 +218,12 @@ export class MockWorld {
   ): Promise<Effects> {
     const exec = (): Outcome => {
       this.tick();
-      const results: BroadcastResult[] = msg.targetAgentIds.map((agentId) =>
-        this.roster.has(agentId)
-          ? { agentId, status: 'sent' }
-          : { agentId, status: 'failed', code: 'NOT_FOUND', message: 'agent not found' }
-      );
+      const injected = this.spec.broadcastFailures ? this.injectedFailures(msg.targetAgentIds) : new Set<string>();
+      const results: BroadcastResult[] = msg.targetAgentIds.map((agentId): BroadcastResult => {
+        if (!this.roster.has(agentId)) return { agentId, status: 'failed', code: 'NOT_FOUND', message: 'agent not found' };
+        if (injected.has(agentId)) return { agentId, status: 'failed', code: 'INTERNAL', message: INJECTED_FAILURE_MESSAGE };
+        return { agentId, status: 'sent' };
+      });
       for (const r of results) if (r.status === 'sent') this.input(r.agentId, msg.data, publish);
       this.broadcastCount += 1;
       this.last = { ...(msg.reqId !== undefined ? { reqId: msg.reqId } : {}), results };
@@ -219,6 +248,55 @@ export class MockWorld {
   }
 
   /**
+   * partial-broadcast-failure (D-06): among the n known targets, n = 1 fails it and n >= 2 fails a
+   * seeded count in 1..n-1 chosen by a seeded shuffle, so every broadcast to several agents is partial.
+   */
+  private injectedFailures(targets: readonly string[]): Set<string> {
+    const known = [...new Set(targets)].filter((id) => this.roster.has(id));
+    if (known.length <= 1) return new Set(known);
+    const count = this.prng.int(1, known.length - 1);
+    for (let i = known.length - 1; i > 0; i--) {
+      const j = this.prng.int(0, i);
+      [known[i], known[j]] = [known[j], known[i]];
+    }
+    return new Set(known.slice(0, count));
+  }
+
+  /** large-output: a seeded count of output frames, each sized into [minFrameBytes, MAX_FRAME_BYTES]. */
+  private burst(agentId: string, spec: LargeOutputSpec, publish: Frame[]): void {
+    const frames = this.prng.int(spec.burstFrames[0], spec.burstFrames[1]);
+    for (let k = 0; k < frames; k++) publish.push(this.burstFrame(agentId, spec.minFrameBytes));
+  }
+
+  /**
+   * One near-limit output frame of seeded printable ASCII lines ending in CR LF. The serialized UTF-8
+   * size is drawn in [minBytes, LIMITS.MAX_FRAME_BYTES] and hit exactly: every data character costs one
+   * JSON byte and every CR LF four.
+   */
+  private burstFrame(agentId: string, minBytes: number): Frame {
+    const target = this.prng.int(minBytes, LIMITS.MAX_FRAME_BYTES);
+    const empty: Frame = { type: 'agent:output', agentId, data: '' };
+    let budget = target - Buffer.byteLength(JSON.stringify(empty), 'utf8');
+    let chunk = '';
+    for (let i = 0; i < BURST_CHUNK_CHARS; i++) chunk += BURST_ALPHABET[this.prng.int(0, BURST_ALPHABET.length - 1)];
+    const source = chunk.repeat(4);
+    const lengths: number[] = [];
+    while (budget >= BURST_LINE_CHARS + CRLF_JSON_BYTES) {
+      lengths.push(BURST_LINE_CHARS);
+      budget -= BURST_LINE_CHARS + CRLF_JSON_BYTES;
+    }
+    // The remainder is below one line: a short last line, or (under four bytes) a longer previous line.
+    if (budget >= CRLF_JSON_BYTES || lengths.length === 0) lengths.push(budget - CRLF_JSON_BYTES);
+    else lengths[lengths.length - 1] += budget;
+    const lines = lengths.map((len, i) => `${source.slice(i % BURST_CHUNK_CHARS, (i % BURST_CHUNK_CHARS) + len)}\r\n`);
+    const frame: Frame = { type: 'agent:output', agentId, data: lines.join('') };
+    if (Buffer.byteLength(JSON.stringify(frame), 'utf8') > LIMITS.MAX_FRAME_BYTES) {
+      throw new Error('large-output frame over the frame limit');
+    }
+    return frame;
+  }
+
+  /**
    * The echo shell (07-01 echo contract): printable input is echoed; CR commits the line and prints
    * CR LF, the response and the prompt; `echo <text>` responds with exactly <text>; another non-empty
    * line responds with `[mock] <seeded word> <line, first 80 characters>`; Ctrl+C prints ^C and a
@@ -233,8 +311,15 @@ export class MockWorld {
     for (let i = 0; i < chars.length; i++) {
       const ch = chars[i];
       if (ch === '\r') {
-        out += `\r\n${this.respond(shell.line)}${this.prompt(shell)}`;
+        out += `\r\n${this.respond(shell.line)}`;
         shell.line = '';
+        if (this.spec.largeOutput) {
+          // large-output: a burst follows every committed line, before the fresh prompt.
+          publish.push({ type: 'agent:output', agentId, data: out });
+          this.burst(agentId, this.spec.largeOutput, publish);
+          out = '';
+        }
+        out += this.prompt(shell);
       } else if (ch === '\x03') {
         out += `^C\r\n${this.prompt(shell)}`;
         shell.line = '';
