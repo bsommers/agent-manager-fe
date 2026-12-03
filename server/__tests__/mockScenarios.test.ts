@@ -307,3 +307,246 @@ describe('auth-fail', () => {
     expect(c.frames).toEqual([]);
   });
 });
+
+/** Sends lock-step pings until the server closes the socket (or maxPings pongs arrive). */
+async function pingUntilClosed(c: Client, maxPings = 40): Promise<void> {
+  for (let i = 0; i < maxPings && c.ws.readyState === WebSocket.OPEN; i++) {
+    barrierSeq += 1;
+    const t = 1e9 + barrierSeq;
+    c.send({ type: 'ping', t });
+    await Promise.race([c.waitFor((f) => f.type === 'pong' && f.t === t, 2000).catch(() => undefined), c.closed]);
+  }
+}
+
+/** Sends a hello, then lock-step pings until the server drops the socket; returns the frame count and close code. */
+async function pingUntilDropped(h: MockHandle, maxPings = 40): Promise<{ frames: number; code: number; client: Client }> {
+  const c = await connect(h);
+  c.send(hello());
+  await pingUntilClosed(c, maxPings);
+  const final = await Promise.race([c.closed, new Promise<null>((r) => setTimeout(() => r(null), 300))]);
+  return { frames: c.frames.length, code: final?.code ?? -1, client: c };
+}
+
+async function dropPoints(seed: number, n: number): Promise<number[]> {
+  const h = await mock({ scenario: 'flaky', seed, timeScale: 0 });
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) out.push((await pingUntilDropped(h)).frames);
+  return out;
+}
+
+describe('flaky', () => {
+  it('terminates a lock-step client (1006) after exactly N frames, N in 6..14', async () => {
+    const h = await mock({ scenario: 'flaky', timeScale: 0 });
+    for (let i = 0; i < 5; i++) {
+      const r = await pingUntilDropped(h);
+      expect(r.code).toBe(1006);
+      expect(r.frames).toBeGreaterThanOrEqual(6);
+      expect(r.frames).toBeLessThanOrEqual(14);
+      expect(r.client.frames.at(-1)?.type).toBe('pong');
+    }
+  });
+
+  it('draws the same drop points for the same seed and different ones for another seed', async () => {
+    const a = await dropPoints(1, 5);
+    const b = await dropPoints(1, 5);
+    const c = await dropPoints(2, 5);
+    expect(a).toEqual(b);
+    expect(c).not.toEqual(a);
+  });
+
+  it('keeps the roster across a drop: the reconnect init_list holds the agent', async () => {
+    const h = await mock({ scenario: 'flaky', timeScale: 0 });
+    const c = await ready(h);
+    const ack = await create(c, 'keep', 'r1');
+    await pingUntilClosed(c);
+    expect((await c.closed).code).toBe(1006);
+    const again = await connect(h);
+    const init = await again.waitFor((f) => f.type === 'agent:init_list');
+    expect(init.agents.map((a: any) => a.id)).toEqual([ack.agent.id]);
+  });
+
+  it('answers a create re-sent with the same reqId after a drop from the cache', async () => {
+    const h = await mock({ scenario: 'flaky', timeScale: 0 });
+    const c = await ready(h);
+    c.send({ type: 'agent:create', name: 'once', mode: 'tmux', targetHost: 'localhost:once', reqId: 'r1' });
+    const first = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'r1');
+    await pingUntilClosed(c);
+    expect((await c.closed).code).toBe(1006);
+    const d = await connect(h);
+    await d.waitFor((f) => f.type === 'agent:init_list');
+    d.send(hello());
+    d.send({ type: 'agent:create', name: 'once', mode: 'tmux', targetHost: 'localhost:once', reqId: 'r1' });
+    const second = await d.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'r1');
+    expect(second.agent.id).toBe(first.agent.id);
+    expect(h.state().agents).toBe(1);
+  });
+
+  it('discards frames queued behind the drop and stops publishing to the dropped socket', async () => {
+    const h = await mock({ scenario: 'flaky', timeScale: 0 });
+    const r = await pingUntilDropped(h);
+    expect(r.code).toBe(1006);
+    expect(h.state().connections.open).toBe(0);
+    expect(r.client.frames.length).toBe(r.frames);
+  });
+});
+
+const PRINTABLE = /^[\x20-\x7e\r\n]*$/;
+const sizeOf = (f: Frame) => Buffer.byteLength(JSON.stringify(f), 'utf8');
+const isBurst = (f: Frame) => f.type === 'agent:output' && sizeOf(f) >= LIMITS.MAX_FRAME_BYTES - 2048;
+
+describe('large-output', () => {
+  it('bursts 2..4 near-limit output frames after the create banner', async () => {
+    const h = await mock({ scenario: 'large-output', timeScale: 0 });
+    const c = await ready(h);
+    await create(c, 'big', 'r1');
+    const bursts = c.frames.filter(isBurst);
+    expect(bursts.length).toBeGreaterThanOrEqual(2);
+    expect(bursts.length).toBeLessThanOrEqual(4);
+    for (const f of bursts) {
+      expect(sizeOf(f)).toBeLessThanOrEqual(LIMITS.MAX_FRAME_BYTES);
+      expect(PRINTABLE.test(f.data)).toBe(true);
+      expect(f.data.endsWith('\r\n')).toBe(true);
+      expect(parseServerMessage(f).ok).toBe(true);
+    }
+  });
+
+  it('bursts again after a committed line and still answers echo', async () => {
+    const h = await mock({ scenario: 'large-output', timeScale: 0 });
+    const c = await ready(h);
+    const ack = await create(c, 'big', 'r1');
+    const before = c.frames.filter(isBurst).length;
+    c.send({ type: 'agent:input', agentId: ack.agent.id, data: 'echo big-ok\r' });
+    await c.barrier();
+    const after = c.frames.filter(isBurst).length;
+    expect(after - before).toBeGreaterThanOrEqual(2);
+    expect(after - before).toBeLessThanOrEqual(4);
+    const text = c.frames
+      .filter((f) => f.type === 'agent:output' && !isBurst(f))
+      .map((f) => f.data)
+      .join('');
+    expect(text.split('\r\n')).toContain('big-ok');
+  });
+
+  it('never sends a frame over LIMITS.MAX_FRAME_BYTES', async () => {
+    const h = await mock({ scenario: 'large-output', timeScale: 0, seed: 7 });
+    const c = await ready(h);
+    const ack = await create(c, 'big', 'r1');
+    for (let i = 0; i < 3; i++) c.send({ type: 'agent:input', agentId: ack.agent.id, data: `line ${i}\r` });
+    await c.barrier();
+    expect(c.frames.length).toBeGreaterThan(10);
+    for (const f of c.frames) expect(sizeOf(f)).toBeLessThanOrEqual(LIMITS.MAX_FRAME_BYTES);
+    expect(c.frames.filter(isBurst).length).toBeGreaterThanOrEqual(8);
+  });
+});
+
+async function threeAgents(h: MockHandle): Promise<{ c: Client; ids: string[] }> {
+  const c = await ready(h);
+  const ids: string[] = [];
+  for (const n of ['a', 'b', 'c']) ids.push((await create(c, n, `c-${n}`)).agent.id);
+  return { c, ids };
+}
+
+const INJECTED = { status: 'failed', code: 'INTERNAL', message: 'injected broadcast failure (mock)' };
+
+describe('partial-broadcast-failure', () => {
+  it('fails a non-empty proper subset with an INTERNAL result and sends input only to the rest', async () => {
+    const h = await mock({ scenario: 'partial-broadcast-failure' });
+    const { c, ids } = await threeAgents(h);
+    c.send({ type: 'agent:broadcast', targetAgentIds: ids, data: 'echo pbf\r', reqId: 'b1' });
+    const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'b1');
+    await c.barrier();
+    expect(ack.results.map((r: any) => r.agentId)).toEqual(ids);
+    const failed = ack.results.filter((r: any) => r.status === 'failed');
+    const sent = ack.results.filter((r: any) => r.status === 'sent');
+    expect(failed.length).toBeGreaterThanOrEqual(1);
+    expect(sent.length).toBeGreaterThanOrEqual(1);
+    for (const r of failed) expect(r).toMatchObject(INJECTED);
+    for (const r of sent) expect(outputOf(c, r.agentId).split('\r\n')).toContain('pbf');
+    for (const r of failed) expect(outputOf(c, r.agentId)).not.toContain('pbf');
+    expect(h.state().lastBroadcast).toEqual({ reqId: 'b1', results: ack.results });
+  });
+
+  it('without a reqId sends one agent:error per failed target and no ack', async () => {
+    const h = await mock({ scenario: 'partial-broadcast-failure' });
+    const { c, ids } = await threeAgents(h);
+    const from = c.frames.length;
+    c.send({ type: 'agent:broadcast', targetAgentIds: ids, data: 'x' });
+    await c.barrier();
+    const tail = c.frames.slice(from);
+    expect(tail.some((f) => f.type === 'agent:ack')).toBe(false);
+    const errors = tail.filter((f) => f.type === 'agent:error');
+    const failed = h.state().lastBroadcast!.results.filter((r) => r.status === 'failed');
+    expect(errors.length).toBe(failed.length);
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(errors.length).toBeLessThanOrEqual(2);
+    for (const e of errors) {
+      expect(e).not.toHaveProperty('reqId');
+      expect(e.code).toBe('INTERNAL');
+      expect(failed.map((r) => r.agentId)).toContain(e.agentId);
+    }
+  });
+
+  it('fails the only target of a one-target broadcast', async () => {
+    const h = await mock({ scenario: 'partial-broadcast-failure' });
+    const c = await ready(h);
+    const id = (await create(c, 'solo', 'c1')).agent.id;
+    c.send({ type: 'agent:broadcast', targetAgentIds: [id], data: 'echo solo\r', reqId: 'b1' });
+    const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'b1');
+    expect(ack.results).toEqual([{ agentId: id, ...INJECTED }]);
+  });
+
+  it('every one of 20 three-target broadcasts has at least one sent and one failed', async () => {
+    const h = await mock({ scenario: 'partial-broadcast-failure' });
+    const { c, ids } = await threeAgents(h);
+    const failedSets = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      c.send({ type: 'agent:broadcast', targetAgentIds: ids, data: 'y', reqId: `b${i}` });
+      const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === `b${i}`);
+      const failed = ack.results.filter((r: any) => r.status === 'failed').map((r: any) => r.agentId as string);
+      expect(failed.length).toBeGreaterThanOrEqual(1);
+      expect(failed.length).toBeLessThanOrEqual(2);
+      failedSets.add(failed.sort().join(','));
+    }
+    expect(failedSets.size).toBeGreaterThan(1);
+  });
+
+  it('two fresh mocks with the same seed fail the same targets', async () => {
+    const run = async () => {
+      const h = await mock({ scenario: 'partial-broadcast-failure', seed: 1 });
+      const { c, ids } = await threeAgents(h);
+      const out: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        c.send({ type: 'agent:broadcast', targetAgentIds: ids, data: 'z', reqId: `b${i}` });
+        const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === `b${i}`);
+        out.push(JSON.stringify(ack.results));
+      }
+      return out;
+    };
+    expect(await run()).toEqual(await run());
+  });
+
+  it('still reports unknown targets NOT_FOUND', async () => {
+    const h = await mock({ scenario: 'partial-broadcast-failure' });
+    const { c, ids } = await threeAgents(h);
+    c.send({ type: 'agent:broadcast', targetAgentIds: [...ids, 'm-unknown'], data: 'q', reqId: 'b1' });
+    const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'b1');
+    expect(ack.results.at(-1)).toEqual({ agentId: 'm-unknown', status: 'failed', code: 'NOT_FOUND', message: 'agent not found' });
+  });
+});
+
+describe('normal is unaffected by the seeded scenarios', () => {
+  it('shows no drop, no burst and no injected failure for the same script', async () => {
+    const h = await mock({ scenario: 'normal' });
+    const r = await pingUntilDropped(h, 20);
+    expect(r.code).toBe(-1);
+    expect(r.frames).toBe(22);
+    const { c, ids } = await threeAgents(h);
+    c.send({ type: 'agent:input', agentId: ids[0], data: 'echo n\r' });
+    c.send({ type: 'agent:broadcast', targetAgentIds: ids, data: 'echo all\r', reqId: 'b1' });
+    const ack = await c.waitFor((f) => f.type === 'agent:ack' && f.reqId === 'b1');
+    await c.barrier();
+    expect(ack.results.every((r: any) => r.status === 'sent')).toBe(true);
+    for (const f of c.frames) expect(sizeOf(f)).toBeLessThan(4096);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  });
+});
