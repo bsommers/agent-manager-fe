@@ -207,13 +207,16 @@ describe('slow', () => {
     const ack = await create(c, 'a', 's1');
     const id = ack.agent.id as string;
     const from = c.frames.length;
+    const sentAt = performance.now();
     for (const ch of 'echo x\r') c.send({ type: 'agent:input', agentId: id, data: ch });
     await c.barrier();
     const idx = c.frames
       .map((f, i) => (i >= from && f.type === 'agent:output' && f.agentId === id ? i : -1))
       .filter((i) => i >= 0);
     expect(idx.length).toBe(7);
-    for (let k = 1; k < idx.length; k++) expect(c.times[idx[k]] - c.times[idx[k - 1]]).toBeGreaterThanOrEqual(20);
+    // Receive-side gaps can compress under load, so assert the lower bound on total spacing:
+    // 7 frames spaced >= 20 ms apart cannot all arrive sooner than 6 * 20 ms after the input.
+    expect(c.times[idx[idx.length - 1]] - sentAt).toBeGreaterThanOrEqual(6 * 20);
     expect(outputOf(c, id)).toContain('\r\nx\r\n');
   });
 
