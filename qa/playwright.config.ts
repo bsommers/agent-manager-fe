@@ -5,6 +5,7 @@ const baseURL = process.env.QA_BASE_URL ?? 'http://localhost:3000';
 export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.e2e.ts',
+  testIgnore: ['**/mock/**'],
   outputDir: './test-results',
   workers: 1,
   fullyParallel: false,

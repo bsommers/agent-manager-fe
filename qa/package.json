@@ -3,6 +3,6 @@
   "private": true,
   "version": "1.0.0",
   "description": "Playwright QA driver for docs/qa-test-plan.md section 5 (live stack)",
-  "scripts": { "test": "playwright test" },
+  "scripts": { "test": "playwright test", "test:mock": "playwright test -c playwright.mock.config.ts" },
   "devDependencies": { "@playwright/test": "1.64.1", "@types/node": "22.10.0" }
 }
